@@ -1,0 +1,790 @@
+name: Build Android AVIF Encoder (SVT-AV1)
+
+# مسیر فایل در ریپو:  .github/workflows/build-android-avif.yml
+# این فایل کل پروژه اندروید را خودش می‌سازد؛ ریپو می‌تواند فقط همین فایل را داشته باشد.
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+env:
+  SVTAV1_VERSION: v3.0.2
+  LIBAVIF_VERSION: v1.2.1
+  ABI: arm64-v8a          # Snapdragon 865 = ARMv8.2-A (Cortex-A77/A55)
+  API_LEVEL: 28
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build pkg-config git
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "cmake;3.22.1" > /dev/null
+
+      - name: Cache native libs
+        id: cache-native
+        uses: actions/cache@v4
+        with:
+          path: native-out
+          key: native-static-${{ env.SVTAV1_VERSION }}-${{ env.LIBAVIF_VERSION }}-${{ env.ABI }}-v2
+
+      # ---------------- SVT-AV1 (static, NEON) ----------------
+      - name: Build SVT-AV1
+        if: steps.cache-native.outputs.cache-hit != 'true'
+        run: |
+          NDK="$ANDROID_NDK_LATEST_HOME"
+          PREFIX="$GITHUB_WORKSPACE/native-out"
+          git clone --depth 1 --branch "$SVTAV1_VERSION" https://gitlab.com/AOMediaCodec/SVT-AV1.git
+          cmake -S SVT-AV1 -B SVT-AV1/build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=$ABI \
+            -DANDROID_PLATFORM=android-$API_LEVEL \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DBUILD_APPS=OFF \
+            -DBUILD_DEC=OFF \
+            -DBUILD_TESTING=OFF
+          cmake --build SVT-AV1/build
+          cmake --install SVT-AV1/build
+
+      # ---------------- libavif (static, SVT encoder) ----------------
+      - name: Build libavif
+        if: steps.cache-native.outputs.cache-hit != 'true'
+        run: |
+          NDK="$ANDROID_NDK_LATEST_HOME"
+          PREFIX="$GITHUB_WORKSPACE/native-out"
+          git clone --depth 1 --branch "$LIBAVIF_VERSION" https://github.com/AOMediaCodec/libavif.git
+          export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
+          cmake -S libavif -B libavif/build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=$ABI \
+            -DANDROID_PLATFORM=android-$API_LEVEL \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+            -DCMAKE_FIND_ROOT_PATH="$PREFIX" \
+            -DCMAKE_PREFIX_PATH="$PREFIX" \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DAVIF_CODEC_SVT=SYSTEM \
+            -DAVIF_CODEC_AOM=OFF \
+            -DAVIF_CODEC_DAV1D=OFF \
+            -DAVIF_LIBYUV=OFF \
+            -DAVIF_LIBSHARPYUV=OFF \
+            -DAVIF_BUILD_APPS=OFF \
+            -DAVIF_BUILD_TESTS=OFF
+          cmake --build libavif/build
+          cmake --install libavif/build
+
+      # ---------------- Generate Android project ----------------
+      - name: Generate Android project files
+        run: |
+          mkdir -p app/src/main/cpp/third_party/native
+          mkdir -p app/src/main/java/com/example/avifenc
+
+          cp -r native-out/lib native-out/include app/src/main/cpp/third_party/native/
+          ls app/src/main/cpp/third_party/native/lib
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "AvifEncoder"
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx3g
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+
+          android {
+              namespace 'com.example.avifenc'
+              compileSdk 34
+
+              def ndkEnv = System.getenv("ANDROID_NDK_LATEST_HOME")
+              if (ndkEnv) { ndkVersion new File(ndkEnv).name }
+
+              defaultConfig {
+                  applicationId "com.example.avifenc"
+                  minSdk 29
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+                  ndk { abiFilters 'arm64-v8a' }
+              }
+
+              externalNativeBuild {
+                  cmake {
+                      path "src/main/cpp/CMakeLists.txt"
+                      version "3.22.1"
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = '17' }
+          }
+
+          dependencies {
+              implementation 'androidx.core:core-ktx:1.13.1'
+              implementation 'androidx.appcompat:appcompat:1.7.0'
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:label="AVIF Encoder"
+                  android:largeHeap="true"
+                  android:theme="@style/Theme.AppCompat.DayNight.DarkActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <!-- انکودر در پروسه جدا اجرا می‌شود تا کرش آن برنامه را نبندد -->
+                  <service
+                      android:name=".EncodeService"
+                      android:process=":enc"
+                      android:exported="false" />
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/cpp/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.18)
+          project(avifjni C CXX)
+
+          set(NATIVE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/native)
+
+          add_library(avif STATIC IMPORTED)
+          set_target_properties(avif PROPERTIES IMPORTED_LOCATION ${NATIVE}/lib/libavif.a)
+
+          add_library(svtav1 STATIC IMPORTED)
+          set_target_properties(svtav1 PROPERTIES IMPORTED_LOCATION ${NATIVE}/lib/libSvtAv1Enc.a)
+
+          add_library(avifjni SHARED avif_jni.cpp)
+          target_include_directories(avifjni PRIVATE ${NATIVE}/include)
+          target_link_options(avifjni PRIVATE -Wl,-z,max-page-size=16384)
+          target_link_libraries(avifjni avif svtav1 jnigraphics log m)
+          EOF
+
+          cat > app/src/main/cpp/avif_jni.cpp <<'EOF'
+          #include <jni.h>
+          #include <android/bitmap.h>
+          #include <avif/avif.h>
+          #include <stdio.h>
+
+          static avifResult runEncode(avifImage* image, int crf, int speed, bool lossless,
+                                      int threads, bool lowMem, bool withOpts, avifRWData* out) {
+              avifEncoder* enc = avifEncoderCreate();
+              if (!enc) return AVIF_RESULT_OUT_OF_MEMORY;
+              enc->codecChoice = AVIF_CODEC_CHOICE_SVT;
+              enc->speed = speed;
+              enc->maxThreads = threads;
+              if (lossless) {
+                  enc->quality = AVIF_QUALITY_LOSSLESS;
+                  enc->qualityAlpha = AVIF_QUALITY_LOSSLESS;
+              } else {
+                  enc->minQuantizer = crf;
+                  enc->maxQuantizer = crf;
+                  enc->minQuantizerAlpha = 0;
+                  enc->maxQuantizerAlpha = 0;
+              }
+              if (withOpts) {
+                  char buf[16];
+                  snprintf(buf, sizeof(buf), "%d", threads);
+                  avifEncoderSetCodecSpecificOption(enc, "lp", buf);          // سطح موازی‌سازی SVT-AV1
+                  if (lowMem) avifEncoderSetCodecSpecificOption(enc, "lookahead", "0");
+              }
+              avifResult r = avifEncoderWrite(enc, image, out);
+              avifEncoderDestroy(enc);
+              return r;
+          }
+
+          extern "C" JNIEXPORT jbyteArray JNICALL
+          Java_com_example_avifenc_AvifEncoder_encode(
+                  JNIEnv* env, jobject, jobject bitmap,
+                  jint crf, jint speed, jboolean tenBit, jboolean lossless,
+                  jint threads, jboolean hasAlpha, jboolean lowMem) {
+
+              AndroidBitmapInfo info;
+              if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
+                  info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) {
+                  return nullptr;
+              }
+              void* px = nullptr;
+              if (AndroidBitmap_lockPixels(env, bitmap, &px) != ANDROID_BITMAP_RESULT_SUCCESS) {
+                  return nullptr;
+              }
+
+              avifPixelFormat fmt = lossless ? AVIF_PIXEL_FORMAT_YUV444 : AVIF_PIXEL_FORMAT_YUV420;
+              avifImage* image = avifImageCreate(info.width, info.height, tenBit ? 10 : 8, fmt);
+              if (!image) {
+                  AndroidBitmap_unlockPixels(env, bitmap);
+                  return nullptr;
+              }
+              image->colorPrimaries = AVIF_COLOR_PRIMARIES_BT709;
+              image->transferCharacteristics = AVIF_TRANSFER_CHARACTERISTICS_SRGB;
+              if (lossless) {
+                  image->matrixCoefficients = AVIF_MATRIX_COEFFICIENTS_IDENTITY;
+                  image->yuvRange = AVIF_RANGE_FULL;
+              } else {
+                  image->matrixCoefficients = AVIF_MATRIX_COEFFICIENTS_BT709;
+              }
+
+              avifRGBImage rgb;
+              avifRGBImageSetDefaults(&rgb, image);
+              rgb.format = AVIF_RGB_FORMAT_RGBA;
+              rgb.ignoreAlpha = hasAlpha ? AVIF_FALSE : AVIF_TRUE;
+              rgb.depth = 8;
+              rgb.pixels = reinterpret_cast<uint8_t*>(px);
+              rgb.rowBytes = info.stride;
+              rgb.alphaPremultiplied = hasAlpha ? AVIF_TRUE : AVIF_FALSE;
+
+              avifResult r = avifImageRGBToYUV(image, &rgb);
+              AndroidBitmap_unlockPixels(env, bitmap);
+
+              // آزادسازی حافظه RGB قبل از انکود (کاهش اوج مصرف حافظه)
+              jclass cls = env->GetObjectClass(bitmap);
+              jmethodID rec = env->GetMethodID(cls, "recycle", "()V");
+              if (rec) env->CallVoidMethod(bitmap, rec);
+              if (env->ExceptionCheck()) env->ExceptionClear();
+
+              if (r != AVIF_RESULT_OK) {
+                  avifImageDestroy(image);
+                  return nullptr;
+              }
+
+              avifRWData out = AVIF_DATA_EMPTY;
+              r = runEncode(image, crf, speed, lossless, threads, lowMem, true, &out);
+              if (r != AVIF_RESULT_OK) {
+                  // اگر گزینه‌های SVT پذیرفته نشد، بدون آن‌ها دوباره تلاش کن
+                  avifRWDataFree(&out);
+                  r = runEncode(image, crf, speed, lossless, threads, false, false, &out);
+              }
+
+              jbyteArray result = nullptr;
+              if (r == AVIF_RESULT_OK) {
+                  result = env->NewByteArray(static_cast<jsize>(out.size));
+                  if (result) {
+                      env->SetByteArrayRegion(result, 0, static_cast<jsize>(out.size),
+                                              reinterpret_cast<const jbyte*>(out.data));
+                  }
+              }
+              avifRWDataFree(&out);
+              avifImageDestroy(image);
+              return result;
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/avifenc/MainActivity.kt <<'EOF'
+          package com.example.avifenc
+
+          import android.app.ActivityManager
+          import android.app.ApplicationExitInfo
+          import android.content.ComponentName
+          import android.content.ContentValues
+          import android.content.Context
+          import android.content.Intent
+          import android.content.ServiceConnection
+          import android.graphics.BitmapFactory
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.os.Message
+          import android.os.Messenger
+          import android.os.RemoteException
+          import android.provider.MediaStore
+          import android.provider.OpenableColumns
+          import android.widget.Button
+          import android.widget.CheckBox
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.SeekBar
+          import android.widget.TextView
+          import androidx.activity.result.PickVisualMediaRequest
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import java.io.File
+          import java.io.FileOutputStream
+
+          data class Job(
+              val crf: Int, val speed: Int, val tenBit: Boolean, val lossless: Boolean,
+              val threads: Int, val resizeMax: Int, val lowMem: Boolean
+          )
+
+          class MainActivity : AppCompatActivity() {
+
+              private var inFile: File? = null
+              private var baseName = "image"
+              private lateinit var status: TextView
+              private lateinit var convertBtn: Button
+              private lateinit var crfBar: SeekBar
+              private lateinit var presetBar: SeekBar
+              private lateinit var threadsBar: SeekBar
+              private lateinit var tenBitBox: CheckBox
+              private lateinit var losslessBox: CheckBox
+              private lateinit var resizeBox: CheckBox
+
+              private val ui = Handler(Looper.getMainLooper())
+              private var svc: Messenger? = null
+              private var bound = false
+              private var pendingSend: (() -> Unit)? = null
+              private val queue = ArrayDeque<Job>()
+              private var current: Job? = null
+              private var attemptNo = 0
+              private var startMs = 0L
+
+              private val replyMessenger = Messenger(Handler(Looper.getMainLooper()) { msg ->
+                  when (msg.what) {
+                      MSG_OK -> onEncodeOk(msg.data)
+                      MSG_FAIL -> onEncodeFail(msg.data.getString("err") ?: "نامشخص")
+                  }
+                  true
+              })
+
+              private val conn = object : ServiceConnection {
+                  override fun onServiceConnected(n: ComponentName?, b: IBinder?) {
+                      svc = Messenger(b)
+                      pendingSend?.invoke()
+                      pendingSend = null
+                  }
+
+                  override fun onServiceDisconnected(n: ComponentName?) {
+                      svc = null
+                      if (current != null) onEncoderDied()
+                  }
+              }
+
+              // انتخاب مستقیم از گالری (Photo Picker)
+              private val pick = registerForActivityResult(
+                  ActivityResultContracts.PickVisualMedia()
+              ) { uri -> if (uri != null) loadImage(uri) }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val pad = (16 * resources.displayMetrics.density).toInt()
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(pad, pad, pad, pad)
+                  }
+
+                  val pickBtn = Button(this).apply { text = "انتخاب عکس از گالری" }
+                  pickBtn.setOnClickListener {
+                      pick.launch(
+                          PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                      )
+                  }
+                  root.addView(pickBtn)
+
+                  crfBar = addSlider(root, "CRF (کمتر = کیفیت بیشتر)", 0, 63, 30)
+                  presetBar = addSlider(root, "Preset (0 کندتر/بهتر، 10 سریع‌تر)", 0, 10, 6)
+                  threadsBar = addSlider(root, "تعداد رشته‌ها", 1, 8, 8)
+
+                  tenBitBox = CheckBox(this).apply { text = "AVIF ده‌بیتی (10-bit)" }
+                  losslessBox = CheckBox(this).apply { text = "Lossless" }
+                  resizeBox = CheckBox(this).apply { text = "کاهش ابعاد (حداکثر ۲۰۴۸ پیکسل)" }
+                  losslessBox.setOnCheckedChangeListener { _, checked -> crfBar.isEnabled = !checked }
+                  root.addView(tenBitBox)
+                  root.addView(losslessBox)
+                  root.addView(resizeBox)
+
+                  convertBtn = Button(this).apply { text = "تبدیل و ذخیره در گالری"; isEnabled = false }
+                  convertBtn.setOnClickListener { startEncoding() }
+                  root.addView(convertBtn)
+
+                  status = TextView(this).apply { setPadding(0, pad, 0, 0) }
+                  root.addView(status)
+
+                  setContentView(ScrollView(this).apply { addView(root) })
+              }
+
+              override fun onDestroy() {
+                  unbindEncoder()
+                  super.onDestroy()
+              }
+
+              private fun addSlider(
+                  root: LinearLayout, title: String, min: Int, max: Int, init: Int
+              ): SeekBar {
+                  val label = TextView(this)
+                  val bar = SeekBar(this)
+                  bar.max = max - min
+                  bar.progress = init - min
+                  fun update() { label.text = "$title: ${bar.progress + min}" }
+                  update()
+                  bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) = update()
+                      override fun onStartTrackingTouch(s: SeekBar?) {}
+                      override fun onStopTrackingTouch(s: SeekBar?) {}
+                  })
+                  root.addView(label)
+                  root.addView(bar)
+                  return bar
+              }
+
+              private fun displayName(uri: Uri): String {
+                  try {
+                      contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                          ?.use { c ->
+                              if (c.moveToFirst()) {
+                                  val n = c.getString(0)
+                                  if (!n.isNullOrBlank()) return n.substringBeforeLast('.')
+                              }
+                          }
+                  } catch (_: Throwable) {
+                  }
+                  return "image"
+              }
+
+              // عکس فقط در کش کپی می‌شود؛ دیکد و انکود در پروسه جدا انجام می‌شود
+              private fun loadImage(uri: Uri) {
+                  status.text = "در حال آماده‌سازی عکس…"
+                  convertBtn.isEnabled = false
+                  baseName = displayName(uri) + "_avif"
+                  Thread {
+                      try {
+                          val f = File(cacheDir, "input.img")
+                          val ins = contentResolver.openInputStream(uri)
+                              ?: throw IllegalStateException("فایل باز نشد")
+                          ins.use { i -> FileOutputStream(f).use { o -> i.copyTo(o) } }
+                          val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                          BitmapFactory.decodeFile(f.absolutePath, o)
+                          inFile = f
+                          runOnUiThread {
+                              status.text = "عکس انتخاب شد: ${o.outWidth}×${o.outHeight}"
+                              convertBtn.isEnabled = true
+                          }
+                      } catch (e: Throwable) {
+                          runOnUiThread { status.text = "خطا در بارگذاری: ${e.message}" }
+                      }
+                  }.start()
+              }
+
+              private fun startEncoding() {
+                  if (inFile == null) return
+                  val t = threadsBar.progress + 1
+                  val rs = if (resizeBox.isChecked) 2048 else 0
+                  val base = Job(
+                      crfBar.progress, presetBar.progress, tenBitBox.isChecked,
+                      losslessBox.isChecked, t, rs, false
+                  )
+                  // اگر انکودر کرش کند، خودکار با تنظیمات سبک‌تر دوباره تلاش می‌شود
+                  val list = listOf(
+                      base,
+                      base.copy(threads = minOf(t, 4), lowMem = true),
+                      base.copy(threads = 2, resizeMax = 2048, lowMem = true),
+                      base.copy(threads = 1, resizeMax = 1536, lowMem = true)
+                  ).distinct()
+                  queue.clear()
+                  queue.addAll(list)
+                  attemptNo = 0
+                  startMs = System.currentTimeMillis()
+                  convertBtn.isEnabled = false
+                  runNext()
+              }
+
+              private fun runNext() {
+                  val job = queue.removeFirst()
+                  current = job
+                  attemptNo++
+                  status.text = "تلاش $attemptNo: رشته‌ها=${job.threads}" +
+                      (if (job.resizeMax > 0) "، حداکثر ${job.resizeMax}px" else "") +
+                      (if (job.lowMem) "، حالت کم‌حافظه" else "") + " …"
+
+                  val send: () -> Unit = {
+                      val m = Message.obtain(null, MSG_ENCODE)
+                      m.data = Bundle().apply {
+                          putString("in", inFile!!.absolutePath)
+                          putString("out", File(cacheDir, "out.avif").absolutePath)
+                          putInt("crf", job.crf)
+                          putInt("speed", job.speed)
+                          putBoolean("tenBit", job.tenBit)
+                          putBoolean("lossless", job.lossless)
+                          putInt("threads", job.threads)
+                          putInt("resizeMax", job.resizeMax)
+                          putBoolean("lowMem", job.lowMem)
+                      }
+                      m.replyTo = replyMessenger
+                      try {
+                          svc?.send(m)
+                      } catch (e: RemoteException) {
+                          onEncoderDied()
+                      }
+                  }
+
+                  if (svc == null) {
+                      pendingSend = send
+                      if (!bound) {
+                          bound = bindService(
+                              Intent(this, EncodeService::class.java), conn, Context.BIND_AUTO_CREATE
+                          )
+                          if (!bound) onEncodeFail("اتصال به سرویس انکودر ناموفق بود")
+                      }
+                  } else {
+                      send()
+                  }
+              }
+
+              private fun unbindEncoder() {
+                  if (bound) {
+                      try { unbindService(conn) } catch (_: Throwable) {}
+                      bound = false
+                  }
+                  svc = null
+                  pendingSend = null
+              }
+
+              private fun onEncoderDied() {
+                  if (current == null) return
+                  current = null
+                  unbindEncoder()
+                  ui.postDelayed({
+                      onEncodeFail("پردازش انکودر ناگهان بسته شد ${lastExitInfo()}")
+                  }, 700)
+              }
+
+              private fun lastExitInfo(): String {
+                  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return ""
+                  return try {
+                      val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+                      val e = am.getHistoricalProcessExitReasons(packageName, 0, 8)
+                          .firstOrNull { it.processName.endsWith(":enc") }
+                      if (e == null) "" else {
+                          val r = when (e.reason) {
+                              ApplicationExitInfo.REASON_CRASH_NATIVE -> "native crash"
+                              ApplicationExitInfo.REASON_CRASH -> "java crash"
+                              ApplicationExitInfo.REASON_LOW_MEMORY -> "low memory"
+                              ApplicationExitInfo.REASON_SIGNALED -> "signal"
+                              ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "resource usage"
+                              else -> "reason ${e.reason}"
+                          }
+                          "[$r: ${e.description ?: ""}]"
+                      }
+                  } catch (_: Throwable) {
+                      ""
+                  }
+              }
+
+              private fun onEncodeFail(err: String) {
+                  current = null
+                  if (queue.isNotEmpty()) {
+                      status.text = "$err\nتلاش مجدد با تنظیمات سبک‌تر…"
+                      ui.postDelayed({ runNext() }, 300)
+                  } else {
+                      status.text = "ناموفق: $err"
+                      convertBtn.isEnabled = true
+                  }
+              }
+
+              private fun onEncodeOk(data: Bundle) {
+                  current = null
+                  val out = File(data.getString("out") ?: return)
+                  val w = data.getInt("w")
+                  val h = data.getInt("h")
+                  val size = data.getLong("size")
+                  val tries = attemptNo
+                  status.text = "در حال ذخیره در گالری…"
+                  Thread {
+                      val ok = saveToGallery(out)
+                      out.delete()
+                      runOnUiThread {
+                          val sec = (System.currentTimeMillis() - startMs) / 1000.0
+                          status.text = if (ok) {
+                              "در گالری (Pictures/AVIF) ذخیره شد\n" +
+                                  "${size / 1024} KB، ${w}×${h}، ${"%.1f".format(sec)} ثانیه" +
+                                  (if (tries > 1) "\n(با تنظیمات سبک‌تر، تلاش $tries)" else "")
+                          } else {
+                              "ذخیره در گالری ناموفق بود."
+                          }
+                          convertBtn.isEnabled = true
+                      }
+                  }.start()
+              }
+
+              private fun saveToGallery(file: File): Boolean {
+                  val values = ContentValues().apply {
+                      put(MediaStore.Images.Media.DISPLAY_NAME, "$baseName.avif")
+                      put(MediaStore.Images.Media.MIME_TYPE, "image/avif")
+                      put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/AVIF")
+                      put(MediaStore.Images.Media.IS_PENDING, 1)
+                  }
+                  val uri = contentResolver.insert(
+                      MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values
+                  ) ?: return false
+                  return try {
+                      contentResolver.openOutputStream(uri)?.use { o ->
+                          file.inputStream().use { it.copyTo(o) }
+                      }
+                      values.clear()
+                      values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                      contentResolver.update(uri, values, null, null)
+                      true
+                  } catch (e: Throwable) {
+                      contentResolver.delete(uri, null, null)
+                      false
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/avifenc/EncodeService.kt <<'EOF'
+          package com.example.avifenc
+
+          import android.app.Service
+          import android.content.Intent
+          import android.graphics.Bitmap
+          import android.graphics.ColorSpace
+          import android.graphics.ImageDecoder
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.os.Message
+          import android.os.Messenger
+          import java.io.File
+
+          const val MSG_ENCODE = 1
+          const val MSG_OK = 2
+          const val MSG_FAIL = 3
+
+          object AvifEncoder {
+              init { System.loadLibrary("avifjni") }
+
+              external fun encode(
+                  bitmap: Bitmap, crf: Int, speed: Int, tenBit: Boolean,
+                  lossless: Boolean, threads: Int, hasAlpha: Boolean, lowMem: Boolean
+              ): ByteArray?
+          }
+
+          class EncodeService : Service() {
+
+              private val messenger = Messenger(Handler(Looper.getMainLooper()) { msg ->
+                  if (msg.what == MSG_ENCODE) startJob(msg)
+                  true
+              })
+
+              override fun onBind(intent: Intent?): IBinder = messenger.binder
+
+              private fun reply(to: Messenger?, what: Int, data: Bundle) {
+                  try {
+                      val m = Message.obtain(null, what)
+                      m.data = data
+                      to?.send(m)
+                  } catch (_: Throwable) {
+                  }
+              }
+
+              private fun startJob(msg: Message) {
+                  val d = Bundle(msg.data)
+                  val to = msg.replyTo
+
+                  Thread(null, {
+                      try {
+                          val inPath = d.getString("in")!!
+                          val outPath = d.getString("out")!!
+                          val resizeMax = d.getInt("resizeMax")
+
+                          val src = ImageDecoder.createSource(File(inPath))
+                          var bmp = ImageDecoder.decodeBitmap(src) { dec, info, _ ->
+                              dec.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                              dec.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
+                              val w = info.size.width
+                              val h = info.size.height
+                              val m = maxOf(w, h)
+                              if (resizeMax > 0 && m > resizeMax) {
+                                  val k = resizeMax.toDouble() / m
+                                  dec.setTargetSize(
+                                      maxOf(1, (w * k).toInt()), maxOf(1, (h * k).toInt())
+                                  )
+                              }
+                          }
+                          if (bmp.config != Bitmap.Config.ARGB_8888) {
+                              bmp = bmp.copy(Bitmap.Config.ARGB_8888, false)
+                          }
+                          val w0 = bmp.width
+                          val h0 = bmp.height
+                          val alpha = bmp.hasAlpha()
+
+                          val bytes = AvifEncoder.encode(
+                              bmp,
+                              d.getInt("crf"), d.getInt("speed"),
+                              d.getBoolean("tenBit"), d.getBoolean("lossless"),
+                              d.getInt("threads"), alpha, d.getBoolean("lowMem")
+                          )
+
+                          if (bytes == null) {
+                              reply(to, MSG_FAIL, Bundle().apply { putString("err", "انکود null برگرداند") })
+                          } else {
+                              File(outPath).writeBytes(bytes)
+                              reply(to, MSG_OK, Bundle().apply {
+                                  putString("out", outPath)
+                                  putInt("w", w0)
+                                  putInt("h", h0)
+                                  putLong("size", bytes.size.toLong())
+                              })
+                          }
+                      } catch (e: Throwable) {
+                          reply(to, MSG_FAIL, Bundle().apply { putString("err", "${e.javaClass.simpleName}: ${e.message}") })
+                      }
+                  }, "avif-encode", 64L * 1024 * 1024).start()
+              }
+          }
+          EOF
+
+      - name: Build APK
+        run: gradle assembleDebug --stacktrace
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: avif-encoder-apk
+          path: app/build/outputs/apk/debug/*.apk
